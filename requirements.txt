@@ -1,0 +1,12 @@
+streamlit
+numpy
+pandas
+requests
+trafilatura
+ddgs
+python-docx
+google-genai
+pypdf
+sentence-transformers
+joblib
+scikit-learn==1.10.0
