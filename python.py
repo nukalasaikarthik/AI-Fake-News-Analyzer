@@ -1,5 +1,4 @@
 """AI Fake News Analyzer: NLP + RAG + LLM.  Run: python -m streamlit run app.py"""
-##.\.venv313\Scripts\python.exe -m streamlit run python
 import io
 import json
 import os
@@ -9,23 +8,10 @@ from datetime import date
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
-from importlib import import_module
 
-try:
-    joblib = import_module("joblib")
-except ImportError:
-    joblib = None
-
-try:
-    pd = import_module("pandas")
-except ImportError:
-    pd = None
-
-try:
-    np = import_module("numpy")
-except ImportError:
-    np = None
-
+import joblib
+import numpy as np
+import pandas as pd
 import requests
 import streamlit as st
 import trafilatura
@@ -33,6 +19,7 @@ from ddgs import DDGS
 from docx import Document
 from google import genai
 from pypdf import PdfReader
+from sklearn.feature_extraction.text import TfidfVectorizer
 
 
 def secret(name):
@@ -53,12 +40,6 @@ TRUSTED = ("reuters.com", "apnews.com", "bbc.", "pib.gov.in", "thehindu.com",
            "indianexpress.com", "who.int", ".gov")
 FACTCHECKERS = ("altnews.in", "boomlive.in", "factly.in", "snopes.com",
                 "politifact.com", "factcheck.org", "fullfact.org")
-
-
-@st.cache_resource(show_spinner="Loading language model...")
-def embedder():
-    from sentence_transformers import SentenceTransformer  # slow import, so done here
-    return SentenceTransformer("all-MiniLM-L6-v2")
 
 
 @st.cache_resource
@@ -146,18 +127,19 @@ def page_text(url):
         return ""
 
 
-def retrieve(model, claim, own_url):
+def retrieve(claim, own_url, quick=False):
     """RAG: parallel search and download, then rank passages by similarity."""
     with ThreadPoolExecutor(8) as pool:
         checks = pool.submit(fact_checks, claim)
-        searches = pool.map(web_search, [("news", claim), ("text", claim),
-                                         ("text", claim + " fact check")])
+        queries = [("text", claim)] if quick else [
+            ("news", claim), ("text", claim), ("text", claim + " fact check")]
+        searches = pool.map(web_search, queries)
         unique = {}
         for h in checks.result() + [h for group in searches for h in group]:
-            if h["url"] and h["url"] != own_url:
+            if str(h["url"]).startswith("http") and h["url"] != own_url:  # drop broken links
                 unique.setdefault(h["url"], h)
         hits = list(unique.values())
-        bodies = list(pool.map(page_text, [h["url"] for h in hits[:6]]))
+        bodies = [] if quick else list(pool.map(page_text, [h["url"] for h in hits[:6]]))
     passages = []
     for i, h in enumerate(hits):
         words = bodies[i].split() if i < len(bodies) else []
@@ -165,14 +147,18 @@ def retrieve(model, claim, own_url):
         passages += [{**h, "text": c} for c in [f"{h['title']}. {h['text']}"] + chunks]
     if not passages:
         return []
-    scores = model.encode([p["text"] for p in passages], normalize_embeddings=True) @ \
-        model.encode(claim, normalize_embeddings=True)
+    try:
+        matrix = TfidfVectorizer(stop_words="english").fit_transform(
+            [claim] + [p["text"] for p in passages])
+    except ValueError:
+        return []
+    scores = (matrix[1:] @ matrix[0].T).toarray().ravel()
     best, domains = [], set()
     for i in np.argsort(scores)[::-1]:
         d = urlparse(passages[i]["url"]).netloc.lower().removeprefix("www.")
-        if d not in domains and scores[i] > 0.35:
+        if d not in domains and scores[i] > 0.08:
             domains.add(d)
-            best.append({**passages[i], "domain": d, "score": float(scores[i])})
+            best.append({**passages[i], "domain": d, "score": min(1.0, 0.4 + float(scores[i]))})
         if len(best) == 6:
             break
     return best
@@ -238,24 +224,45 @@ Return JSON: {{"results": [{{"claim": 0, "stances": [{{"id": 0, "stance": "neutr
     return results
 
 
-@st.cache_data(ttl=3600, show_spinner="Searching the web and checking claims. Please do not refresh...")
-def analyze(text, n, own_url, every_headline):
-    client, model = genai.Client(api_key=GEMINI_API_KEY), embedder()
+def safe_retrieve(claim, own_url, quick):
+    try:
+        return retrieve(claim, own_url, quick)
+    except Exception:
+        return []
+
+
+def analyze(text, n, own_url, every_headline, bar):
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    bar.progress(0.0, text="Reading headlines...")
     claims = extract_headlines(client, text) if every_headline \
         else extract_claims(client, text, n)
-
-    def safe_retrieve(claim):
-        try:
-            return retrieve(model, claim, own_url)
-        except Exception:
-            return []
-
-    with ThreadPoolExecutor(3) as pool:
-        evidence = list(pool.map(safe_retrieve, claims))
-    results = []
-    for i in range(0, len(claims), 5):
-        results += judge(client, claims[i:i + 5], evidence[i:i + 5])
+    quick = len(claims) > 10  # large files: one search each, no page downloads
+    results, table = [], st.empty()
+    for i in range(0, len(claims), 10):
+        batch = claims[i:i + 10]
+        with ThreadPoolExecutor(5) as pool:
+            evidence = list(pool.map(lambda c: safe_retrieve(c, own_url, quick), batch))
+        results += judge(client, batch, evidence)
+        bar.progress(len(results) / len(claims), text=f"Checked {len(results)} of {len(claims)}")
+        table.dataframe(pd.DataFrame(to_rows("", results)).drop(columns="document"), hide_index=True)
+    table.empty()
     return results
+
+
+def to_rows(name, results):
+    rows = []
+    for number, r in enumerate(results, 1):
+        f = r["fake"]
+        links = [x["url"] for x in sorted(r["sources"], key=lambda x: x["stance"] == "neutral")]
+        rows.append({
+            "document": name, "no": number, "headline": r["claim"],
+            "true_%": None if f is None else round((1 - f) * 100),
+            "fake_%": None if f is None else round(f * 100),
+            "verdict": "Unverified" if f is None else "Likely fake" if f >= 0.6
+            else "Likely true" if f <= 0.4 else "Disputed",
+            **{f"source_{k + 1}": links[k] if k < len(links) else None for k in range(3)},
+            "correction": r.get("correction", "")})
+    return rows
 
 
 def banner(fake):
@@ -282,36 +289,18 @@ def show(name, results, style):
         st.caption(f"Writing-style signal (TF-IDF + Logistic Regression): {style:.0%} similar "
                    "to the fake training articles. It does not check facts and is not "
                    "part of the verdict above.")
-    sources = {s["url"]: s for r in results for s in r["sources"]}
-    a, b, c = st.columns(3)
-    a.metric("Claims checked", len(results))
-    b.metric("Claims verified", len(scored))
-    c.metric("Sources read", len(sources))
-    for r in results:
-        if r.get("correction"):
-            st.info(f"Correct fact: {r['correction']}")
-        tag = "Unverified" if r["fake"] is None else f"{r['fake']:.0%} fake"
-        with st.expander(f"{tag}: {r['claim']}"):
+    st.write(f"**{len(scored)} of {len(results)} headlines verified**")
+    rows = to_rows(name, results)
+    links = {f"source_{k}": st.column_config.LinkColumn(f"Source {k}", display_text="Open")
+             for k in (1, 2, 3)}
+    st.dataframe(pd.DataFrame(rows).drop(columns="document"), hide_index=True,
+                 use_container_width=True, column_config=links)
+    with st.expander("Explanations and all sources"):
+        for number, r in enumerate(results, 1):
+            st.markdown(f"**{number}. {r['claim']}**")
             st.write(r["explanation"])
-    st.markdown("#### Sources")
-    icons = {"supports": "🟢 Supports", "refutes": "🔴 Refutes"}
-    for url, s in sources.items():
-        title = re.sub(r"[\[\]]", "", s["title"]) or url
-        st.markdown(f"{icons.get(s['stance'], '⚪ Neutral')}: [{title}]({url}) ({s['domain']})")
-    if not sources:
-        st.caption("No relevant sources found. Try a more specific claim.")
-    rows = []
-    for r in results:
-        f = r["fake"]
-        rows.append({
-            "document": name, "headline": r["claim"],
-            "true_%": None if f is None else round((1 - f) * 100),
-            "fake_%": None if f is None else round(f * 100),
-            "verdict": "Unverified" if f is None else "Likely fake" if f >= 0.6
-            else "Likely true" if f <= 0.4 else "Disputed",
-            "correction": r.get("correction", ""),
-            "sources": " ; ".join(x["url"] for x in r["sources"]
-                                  if x["stance"] != "neutral")})
+            for x in r["sources"]:
+                st.markdown(f"- {x['stance']}: [{x['domain']}]({x['url']})")
     return rows
 
 
@@ -329,9 +318,7 @@ def main():
     files = t3.file_uploader("PDF, DOCX or TXT", type=["pdf", "docx", "txt"],
                              accept_multiple_files=True)
 
-    clicked = st.button("Verify news", type="primary", use_container_width=True)
-    embedder()  # loads once, after the page is already on screen
-    if clicked:
+    if st.button("Verify news", type="primary", use_container_width=True):
         if not GEMINI_API_KEY or GEMINI_API_KEY.startswith("PASTE"):
             st.error("Set GEMINI_API_KEY in .streamlit/secrets.toml (see README).")
             return
@@ -346,17 +333,15 @@ def main():
             jobs.append(("Pasted text", pasted, ""))
         jobs += [(f.name, f, "") for f in files or []]
         done, bar = [], st.progress(0.0)
-        for i, (name, source, own) in enumerate(jobs):
-            bar.progress(i / len(jobs), text=f"Checking {name}")
+        for name, source, own in jobs:
             try:
                 text = source if isinstance(source, str) else read_file(source)
                 if len(text.strip()) < 30:
                     st.error(f"{name}: too little readable text (scanned PDFs need OCR).")
                     continue
-                res = analyze(text, n, own, every)
+                many = every or not isinstance(source, str)  # uploads: every headline
+                res = analyze(text, n, own, many, bar)
                 done.append((name, res, style_score(text)))
-                if any(r.get("failed") for r in res):
-                    analyze.clear()  # do not keep failed checks
             except Exception as err:
                 st.error(f"{name}: {err}")
         bar.empty()
@@ -368,8 +353,6 @@ def main():
         rows = [row for name, res, style in st.session_state["done"]
                 for row in show(name, res, style)]
         table = pd.DataFrame(rows)
-        st.subheader("Result for each headline")
-        st.dataframe(table, hide_index=True, use_container_width=True)
         st.download_button("Download CSV", table.to_csv(index=False).encode("utf-8-sig"), "results.csv", "text/csv")
 
 
