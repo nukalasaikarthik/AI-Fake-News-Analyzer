@@ -3,6 +3,7 @@
 Checks news claims against live web evidence using NLP, RAG and an LLM.
 
 **Live demo:** https://ai-fake-news-analyzer-c9qrt68i6snxdju4hjextv.streamlit.app
+
 **Short Demo Video**:https://www.loom.com/share/90561838029148fdbc720752d50338c3)
 ## How it works
 1. Gemini extracts checkable claims from text, a URL or a PDF/DOCX/TXT file.
